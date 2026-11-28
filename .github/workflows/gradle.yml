@@ -17,18 +17,18 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - name: Set up JDK 21
-      uses: actions/setup-java@v4
+      uses: actions/setup-java@v5
       with:
         distribution: 'temurin'
         java-version: '21'
     - name: Build
       run: ./gradlew assembleFreeDebug
-    - name: Spotless Check
-      run: ./gradlew spotlessCheck
-    - name: Run tests
-      run: ./gradlew testFreeDebug
     - name: Upload APK
       uses: actions/upload-artifact@v4
       with:
         name: taskbar-free-debug-apk
         path: app/build/outputs/apk/free/debug/*.apk
+    - name: Spotless Check
+      run: ./gradlew spotlessCheck
+    - name: Run tests
+      run: ./gradlew testFreeDebug

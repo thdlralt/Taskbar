@@ -36,7 +36,8 @@ public class IconCache {
     private static IconCache theInstance;
 
     private IconCache(Context context) {
-        userManager = (UserManager) context.getApplicationContext().getSystemService(Context.USER_SERVICE);
+        Context appContext = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        userManager = (UserManager) appContext.getSystemService(Context.USER_SERVICE);
         ActivityManager am = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
         final int memClass = am.getMemoryClass();
         final int cacheSize = (1024 * 1024 * memClass) / 8;
