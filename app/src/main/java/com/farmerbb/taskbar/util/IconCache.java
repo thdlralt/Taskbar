@@ -31,10 +31,12 @@ import static com.farmerbb.taskbar.util.Constants.*;
 public class IconCache {
 
     private final LruCache<String, BitmapDrawable> drawables;
+    private final UserManager userManager;
 
     private static IconCache theInstance;
 
     private IconCache(Context context) {
+        userManager = (UserManager) context.getApplicationContext().getSystemService(Context.USER_SERVICE);
         ActivityManager am = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
         final int memClass = am.getMemoryClass();
         final int cacheSize = (1024 * 1024 * memClass) / 8;
@@ -58,11 +60,13 @@ public class IconCache {
     }
 
     public BitmapDrawable getIcon(Context context, PackageManager pm, LauncherActivityInfo appInfo) {
-        UserManager userManager = (UserManager) context.getSystemService(Context.USER_SERVICE);
+        UserManager um = userManager != null
+                ? userManager
+                : (UserManager) context.getSystemService(Context.USER_SERVICE);
         String name;
 
         try {
-           name = appInfo.getComponentName().flattenToString() + ":" + userManager.getSerialNumberForUser(appInfo.getUser());
+           name = appInfo.getComponentName().flattenToString() + ":" + um.getSerialNumberForUser(appInfo.getUser());
         } catch (NullPointerException e) {
             return U.convertToBitmapDrawable(context, pm.getDefaultActivityIcon());
         }
@@ -119,9 +123,10 @@ public class IconCache {
     }
 
     public void clearCache() {
-        drawables.evictAll();
+        synchronized (drawables) {
+            drawables.evictAll();
+        }
         IconPackManager.getInstance().nullify();
-        System.gc();
     }
 
     private Drawable getIcon(PackageManager pm, LauncherActivityInfo appInfo) {

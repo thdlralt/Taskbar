@@ -63,7 +63,15 @@ public abstract class UIHostService extends Service implements UIHost {
     @Override
     public void onDestroy() {
         super.onDestroy();
-        controller.onDestroyHost(this);
+        if(controller != null)
+            controller.onDestroyHost(this);
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if(level >= TRIM_MEMORY_RUNNING_CRITICAL)
+            com.farmerbb.taskbar.util.IconCache.getInstance(this).clearCache();
     }
 
     @Override

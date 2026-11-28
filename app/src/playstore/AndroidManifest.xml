@@ -392,12 +392,19 @@
             android:name=".activity.dark.EnableAdditionalSettingsActivityDark"
             android:theme="@style/Taskbar.Dialog.FullWidth.Dark"/>
 
-        <service android:name=".service.TaskbarService"/>
-        <service android:name=".service.StartMenuService"/>
-        <service android:name=".service.DashboardService"/>
+        <service
+            android:name=".service.TaskbarService"
+            android:stopWithTask="false"/>
+        <service
+            android:name=".service.StartMenuService"
+            android:stopWithTask="false"/>
+        <service
+            android:name=".service.DashboardService"
+            android:stopWithTask="false"/>
 
         <service
             android:name=".service.NotificationService"
+            android:stopWithTask="false"
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"

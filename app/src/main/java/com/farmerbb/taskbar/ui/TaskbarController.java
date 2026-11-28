@@ -80,8 +80,11 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import android.widget.LinearLayout;
 import android.widget.Space;
@@ -128,14 +131,14 @@ public class TaskbarController extends UIController {
     private Thread thread2;
 
     private boolean isShowingRecents = true;
-    private boolean shouldRefreshRecents = true;
+    private volatile boolean shouldRefreshRecents = true;
     private boolean taskbarShownTemporarily = false;
     private boolean taskbarHiddenTemporarily = false;
     private boolean isRefreshingRecents = false;
     private boolean isFirstStart = true;
 
-    private boolean startThread2 = false;
-    private boolean stopThread2 = false;
+    private volatile boolean startThread2 = false;
+    private volatile boolean stopThread2 = false;
 
     private int refreshInterval = -1;
     private long searchInterval = -1;
@@ -160,6 +163,15 @@ public class TaskbarController extends UIController {
     private Runnable updateParamsRunnable;
 
     private final Map<Integer, Boolean> sysTrayIconStates = new HashMap<>();
+    private final Map<Integer, Integer> sysTrayLastResIds = new HashMap<>();
+    private final Map<String, Boolean> launcherIntentCache = new ConcurrentHashMap<>();
+    private final Map<String, Integer> sysTrayResIdCache = new ConcurrentHashMap<>();
+    private volatile String cachedDefaultLauncherPackage = null;
+    private int refreshCycleCount = 0;
+    private int lastSysTrayAccentColor = 0;
+    private int lastNotificationCount = -1;
+    private int lastNotificationBgColor = 0;
+    private String lastSysTrayTimeText = null;
 
     private final View.OnClickListener ocl = view ->
             U.sendBroadcast(context, ACTION_TOGGLE_START_MENU);
@@ -776,7 +788,7 @@ public class TaskbarController extends UIController {
                         });
                     }
 
-                    SystemClock.sleep(refreshInterval);
+                    if(!sleepInterruptibly(refreshInterval)) break;
                 }
 
                 isRefreshingRecents = false;
@@ -786,12 +798,29 @@ public class TaskbarController extends UIController {
         thread.start();
     }
 
+    private boolean sleepInterruptibly(long millis) {
+        try {
+            Thread.sleep(millis);
+            return true;
+        } catch (InterruptedException e) {
+            return false;
+        }
+    }
+
     @SuppressWarnings("Convert2streamapi")
     @TargetApi(Build.VERSION_CODES.LOLLIPOP_MR1)
     private void updateRecentApps(final boolean firstRefresh) {
         if(isScreenOff()) return;
 
         updateSystemTray();
+
+        if(firstRefresh || refreshCycleCount >= 30) {
+            launcherIntentCache.clear();
+            cachedDefaultLauncherPackage = null;
+            refreshCycleCount = 0;
+        } else {
+            refreshCycleCount++;
+        }
 
         SharedPreferences pref = U.getSharedPreferences(context);
         final PackageManager pm = context.getPackageManager();
@@ -827,18 +856,17 @@ public class TaskbarController extends UIController {
                 List<AppEntry> usageStatsList5 = new ArrayList<>();
                 List<AppEntry> usageStatsList6;
 
-                Intent homeIntent = new Intent(Intent.ACTION_MAIN);
-                homeIntent.addCategory(Intent.CATEGORY_HOME);
-                ResolveInfo defaultLauncher = pm.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY);
+                String defaultLauncherPackage = getDefaultLauncherPackage(pm);
 
                 // Filter out apps without a launcher intent
                 // Also filter out the current launcher, and Taskbar itself
                 for(AppEntry packageInfo : usageStatsList) {
-                    if(hasLauncherIntent(packageInfo.getPackageName())
-                            && !packageInfo.getPackageName().contains(BuildConfig.BASE_APPLICATION_ID)
-                            && !packageInfo.getPackageName().equals(defaultLauncher.activityInfo.packageName)
+                    String packageName = packageInfo.getPackageName();
+                    if(hasLauncherIntent(packageName)
+                            && !packageName.contains(BuildConfig.BASE_APPLICATION_ID)
+                            && !packageName.equals(defaultLauncherPackage)
                             && (!(U.launcherIsDefault(context) && pref.getBoolean(PREF_DESKTOP_MODE, false))
-                            || !packageInfo.getPackageName().equals(pref.getString(PREF_HSL_ID, "null"))))
+                            || !packageName.equals(pref.getString(PREF_HSL_ID, "null"))))
                         usageStatsList2.add(packageInfo);
                 }
 
@@ -856,19 +884,19 @@ public class TaskbarController extends UIController {
                 }
 
                 // Filter out any duplicate entries
-                List<String> applicationIds = new ArrayList<>();
+                Set<String> applicationIds = new HashSet<>();
                 for(AppEntry stats : usageStatsList3) {
-                    if(!applicationIds.contains(stats.getPackageName())) {
+                    if(applicationIds.add(stats.getPackageName())) {
                         usageStatsList4.add(stats);
-                        applicationIds.add(stats.getPackageName());
                     }
                 }
 
                 // Filter out the currently running foreground app, if requested by the user
                 filterForegroundApp(context, pref, searchInterval, applicationIdsToRemove);
+                Set<String> removedIds = new HashSet<>(applicationIdsToRemove);
 
                 for(AppEntry stats : usageStatsList4) {
-                    if(!applicationIdsToRemove.contains(stats.getPackageName())) {
+                    if(!removedIds.contains(stats.getPackageName())) {
                         usageStatsList5.add(stats);
                     }
                 }
@@ -1445,7 +1473,7 @@ public class TaskbarController extends UIController {
                 stopThread2 = false;
 
                 while(!stopThread2) {
-                    SystemClock.sleep(refreshInterval);
+                    if(!sleepInterruptibly(refreshInterval)) break;
 
                     handler2.post(() -> stopThread2 = checkPositionChange());
                 }
@@ -1499,6 +1527,16 @@ public class TaskbarController extends UIController {
     @Override
     public void onDestroyHost(UIHost host) {
         shouldRefreshRecents = false;
+        stopThread2 = true;
+        if(thread != null) thread.interrupt();
+        if(thread2 != null) thread2.interrupt();
+
+        launcherIntentCache.clear();
+        sysTrayResIdCache.clear();
+        sysTrayLastResIds.clear();
+        cachedDefaultLauncherPackage = null;
+        lastSysTrayTimeText = null;
+        lastNotificationCount = -1;
 
         if(layout != null)
             try {
@@ -1557,6 +1595,11 @@ public class TaskbarController extends UIController {
             } catch (IllegalArgumentException ignored) {}
 
             currentTaskbarPosition = 0;
+            launcherIntentCache.clear();
+            sysTrayLastResIds.clear();
+            cachedDefaultLauncherPackage = null;
+            lastSysTrayTimeText = null;
+            lastNotificationCount = -1;
 
             if(U.canDrawOverlays(context))
                 drawTaskbar(host);
@@ -1729,13 +1772,34 @@ public class TaskbarController extends UIController {
         return entries;
     }
 
+    private String getDefaultLauncherPackage(PackageManager pm) {
+        if(cachedDefaultLauncherPackage != null) {
+            return cachedDefaultLauncherPackage;
+        }
+
+        Intent homeIntent = new Intent(Intent.ACTION_MAIN);
+        homeIntent.addCategory(Intent.CATEGORY_HOME);
+        ResolveInfo defaultLauncher = pm.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY);
+        cachedDefaultLauncherPackage = defaultLauncher != null && defaultLauncher.activityInfo != null
+                ? defaultLauncher.activityInfo.packageName
+                : "";
+        return cachedDefaultLauncherPackage;
+    }
+
     private boolean hasLauncherIntent(String packageName) {
+        Boolean cached = launcherIntentCache.get(packageName);
+        if(cached != null) {
+            return cached;
+        }
+
         Intent intentToResolve = new Intent(Intent.ACTION_MAIN);
         intentToResolve.addCategory(Intent.CATEGORY_LAUNCHER);
         intentToResolve.setPackage(packageName);
 
         List<ResolveInfo> ris = context.getPackageManager().queryIntentActivities(intentToResolve, 0);
-        return ris != null && ris.size() > 0;
+        boolean result = ris != null && ris.size() > 0;
+        launcherIntentCache.put(packageName, result);
+        return result;
     }
 
     private boolean isScreenOff() {
@@ -1751,52 +1815,94 @@ public class TaskbarController extends UIController {
         if(!sysTrayEnabled) return;
 
         handler.post(() -> {
-            Map<Integer, Drawable> drawables = new HashMap<>();
-            drawables.put(R.id.battery, getBatteryDrawable());
-            drawables.put(R.id.wifi, getWifiDrawable());
-            drawables.put(R.id.bluetooth, getBluetoothDrawable());
-            drawables.put(R.id.cellular, getCellularDrawable());
+            if(sysTrayLayout == null) return;
 
-            for(Integer key : drawables.keySet()) {
-                ImageView view = sysTrayLayout.findViewById(key);
-                Drawable drawable = drawables.get(key);
+            int accentColor = U.getAccentColor(context);
+            boolean accentChanged = accentColor != lastSysTrayAccentColor;
 
-                if(drawable != null) view.setImageDrawable(drawable);
-                sysTrayIconStates.put(key, drawable != null);
+            Map<Integer, Integer> iconResIds = new HashMap<>();
+            iconResIds.put(R.id.battery, getBatteryDrawableId());
+            iconResIds.put(R.id.wifi, getWifiDrawableId());
+            iconResIds.put(R.id.bluetooth, getBluetoothDrawableId());
+            iconResIds.put(R.id.cellular, getCellularDrawableId());
+
+            for(Map.Entry<Integer, Integer> entry : iconResIds.entrySet()) {
+                int key = entry.getKey();
+                int resId = entry.getValue();
+                boolean visible = resId != 0;
+                sysTrayIconStates.put(key, visible);
+
+                if(visible) {
+                    Integer prevResId = sysTrayLastResIds.get(key);
+                    if(accentChanged || prevResId == null || prevResId != resId) {
+                        Drawable drawable = getDrawableForSysTray(resId, accentColor);
+                        if(drawable != null) {
+                            ImageView view = sysTrayLayout.findViewById(key);
+                            view.setImageDrawable(drawable);
+                            sysTrayLastResIds.put(key, resId);
+                        } else {
+                            sysTrayIconStates.put(key, false);
+                            sysTrayLastResIds.remove(key);
+                        }
+                    }
+                } else {
+                    sysTrayLastResIds.remove(key);
+                }
             }
 
             if(notificationCount > 0) {
                 int color = ColorUtils.setAlphaComponent(U.getBackgroundTint(context), 255);
-                notificationCountText.setTextColor(color);
+                if(color != lastNotificationBgColor) {
+                    notificationCountText.setTextColor(color);
+                    lastNotificationBgColor = color;
+                }
 
-                Drawable drawable = ContextCompat.getDrawable(context, R.drawable.tb_circle);
-                drawable.setTint(U.getAccentColor(context));
+                if(accentChanged || lastNotificationCount <= 0) {
+                    Drawable drawable = ContextCompat.getDrawable(context, R.drawable.tb_circle);
+                    if(drawable != null) {
+                        drawable.setTint(accentColor);
+                        notificationCountCircle.setImageDrawable(drawable);
+                    }
+                }
 
-                notificationCountCircle.setImageDrawable(drawable);
-                notificationCountText.setText(Integer.toString(notificationCount));
+                if(notificationCount != lastNotificationCount) {
+                    notificationCountText.setText(Integer.toString(notificationCount));
+                    lastNotificationCount = notificationCount;
+                }
+
                 sysTrayIconStates.put(R.id.notification_count, true);
-            } else
+            } else {
+                lastNotificationCount = 0;
                 sysTrayIconStates.put(R.id.notification_count, false);
+            }
 
-            time.setText(context.getString(R.string.tb_systray_clock,
-                    DateFormat.getTimeFormat(context).format(new Date()),
-                    DateFormat.getDateFormat(context).format(new Date())));
-            time.setTextColor(U.getAccentColor(context));
+            Date now = new Date();
+            String formattedTime = context.getString(R.string.tb_systray_clock,
+                    DateFormat.getTimeFormat(context).format(now),
+                    DateFormat.getDateFormat(context).format(now));
+            if(!formattedTime.equals(lastSysTrayTimeText)) {
+                time.setText(formattedTime);
+                lastSysTrayTimeText = formattedTime;
+            }
+            if(accentChanged) {
+                time.setTextColor(accentColor);
+                lastSysTrayAccentColor = accentColor;
+            }
         });
     }
 
     @TargetApi(Build.VERSION_CODES.M)
-    private Drawable getBatteryDrawable() {
+    private int getBatteryDrawableId() {
         BatteryManager bm = (BatteryManager) context.getSystemService(Context.BATTERY_SERVICE);
         int batLevel = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
 
         if(batLevel == Integer.MIN_VALUE)
-            return null;
+            return 0;
 
         IntentFilter ifilter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
         Intent batteryStatus = context.registerReceiver(null, ifilter);
 
-        int status = batteryStatus.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+        int status = batteryStatus != null ? batteryStatus.getIntExtra(BatteryManager.EXTRA_STATUS, -1) : -1;
         boolean isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
                 status == BatteryManager.BATTERY_STATUS_FULL;
 
@@ -1818,29 +1924,21 @@ public class TaskbarController extends UIController {
         else
             batDrawable = "full";
 
-        String charging;
-        if(isCharging)
-            charging = "charging_";
-        else
-            charging = "";
-
-        String batRes = "tb_battery_" + charging + batDrawable;
-        int id = getResourceIdFor(batRes);
-
-        return getDrawableForSysTray(id);
+        String charging = isCharging ? "charging_" : "";
+        return getResourceIdFor("tb_battery_" + charging + batDrawable);
     }
 
     @TargetApi(Build.VERSION_CODES.M)
-    private Drawable getWifiDrawable() {
+    private int getWifiDrawableId() {
         ConnectivityManager manager = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
 
         NetworkInfo ethernet = manager.getNetworkInfo(ConnectivityManager.TYPE_ETHERNET);
         if(ethernet != null && ethernet.isConnected())
-            return getDrawableForSysTray(R.drawable.tb_settings_ethernet);
+            return R.drawable.tb_settings_ethernet;
 
         NetworkInfo wifi = manager.getNetworkInfo(ConnectivityManager.TYPE_WIFI);
         if(wifi == null || !wifi.isConnected())
-            return null;
+            return 0;
 
         WifiManager wifiManager = (WifiManager) context.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
         int numberOfLevels = 5;
@@ -1848,35 +1946,29 @@ public class TaskbarController extends UIController {
         WifiInfo wifiInfo = wifiManager.getConnectionInfo();
         int level = WifiManager.calculateSignalLevel(wifiInfo.getRssi(), numberOfLevels);
 
-        String wifiRes = "tb_signal_wifi_" + level + "_bar";
-        int id = getResourceIdFor(wifiRes);
-
-        return getDrawableForSysTray(id);
+        return getResourceIdFor("tb_signal_wifi_" + level + "_bar");
     }
 
-    private Drawable getBluetoothDrawable() {
+    private int getBluetoothDrawableId() {
         BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
         if(adapter != null && adapter.isEnabled())
-            return getDrawableForSysTray(R.drawable.tb_bluetooth);
+            return R.drawable.tb_bluetooth;
 
-        return null;
+        return 0;
     }
 
     @TargetApi(Build.VERSION_CODES.M)
-    private Drawable getCellularDrawable() {
+    private int getCellularDrawableId() {
         if(Settings.Global.getInt(context.getContentResolver(), Settings.Global.AIRPLANE_MODE_ON, 0) != 0)
-            return getDrawableForSysTray(R.drawable.tb_airplanemode_active);
+            return R.drawable.tb_airplanemode_active;
 
         if(cellStrength == -1)
-            return null;
+            return 0;
 
-        String cellRes = "tb_signal_cellular_" + cellStrength + "_bar";
-        int id = getResourceIdFor(cellRes);
-
-        return getDrawableForSysTray(id);
+        return getResourceIdFor("tb_signal_cellular_" + cellStrength + "_bar");
     }
 
-    private Drawable getDrawableForSysTray(int id) {
+    private Drawable getDrawableForSysTray(int id, int accentColor) {
         Drawable drawable = null;
         try {
             drawable = ContextCompat.getDrawable(context, id);
@@ -1884,12 +1976,19 @@ public class TaskbarController extends UIController {
 
         if(drawable == null) return null;
 
-        drawable.setTint(U.getAccentColor(context));
+        drawable.setTint(accentColor);
         return drawable;
     }
 
     private int getResourceIdFor(String name) {
+        Integer cached = sysTrayResIdCache.get(name);
+        if(cached != null) {
+            return cached;
+        }
+
         String packageName = context.getResources().getResourcePackageName(R.drawable.tb_dummy);
-        return context.getResources().getIdentifier(name, "drawable", packageName);
+        int resId = context.getResources().getIdentifier(name, "drawable", packageName);
+        sysTrayResIdCache.put(name, resId);
+        return resId;
     }
 }

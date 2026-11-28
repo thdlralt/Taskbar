@@ -1239,7 +1239,7 @@ public class U {
         context.startService(new Intent(context, TaskbarService.class));
         context.startService(new Intent(context, StartMenuService.class));
         context.startService(new Intent(context, DashboardService.class));
-        if(fullRestart) context.startService(new Intent(context, NotificationService.class));
+        if(fullRestart) startForegroundService(context, new Intent(context, NotificationService.class));
     }
 
     private static void stopTaskbarService(Context context, boolean fullRestart) {
@@ -1277,7 +1277,7 @@ public class U {
 
             Intent intent = new Intent(context, NotificationService.class);
             context.stopService(intent);
-            context.startService(intent);
+            startForegroundService(context, intent);
         }
     }
 

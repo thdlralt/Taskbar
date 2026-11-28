@@ -16,6 +16,7 @@
 package com.farmerbb.taskbar.service;
 
 import android.annotation.TargetApi;
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -29,6 +30,7 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.SystemClock;
 import android.service.quicksettings.TileService;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
@@ -42,6 +44,7 @@ import static com.farmerbb.taskbar.util.Constants.*;
 public class NotificationService extends Service {
 
     private boolean isHidden = true;
+    private boolean receiversRegistered = false;
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -50,21 +53,28 @@ public class NotificationService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if(intent != null && intent.getBooleanExtra(EXTRA_START_SERVICES, false)) {
-            startService(new Intent(this, TaskbarService.class));
-            startService(new Intent(this, StartMenuService.class));
-            startService(new Intent(this, DashboardService.class));
+        SharedPreferences pref = U.getSharedPreferences(this);
+        boolean isActive = pref.getBoolean(PREF_TASKBAR_ACTIVE, false);
+        boolean shouldStartServices = (intent != null && intent.getBooleanExtra(EXTRA_START_SERVICES, false))
+                || (intent == null && isActive && !pref.getBoolean(PREF_IS_HIDDEN, false) && U.canDrawOverlays(this));
+
+        if(shouldStartServices) {
+            startTaskbarServices();
         }
 
         return START_STICKY;
     }
 
+    private void startTaskbarServices() {
+        startService(new Intent(this, TaskbarService.class));
+        startService(new Intent(this, StartMenuService.class));
+        startService(new Intent(this, DashboardService.class));
+    }
+
     BroadcastReceiver userForegroundReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            startService(new Intent(context, TaskbarService.class));
-            startService(new Intent(context, StartMenuService.class));
-            startService(new Intent(context, DashboardService.class));
+            startTaskbarServices();
         }
     };
 
@@ -157,6 +167,7 @@ public class NotificationService extends Service {
                 if(!isHidden) {
                     registerReceiver(userForegroundReceiver, new IntentFilter(Intent.ACTION_USER_FOREGROUND));
                     registerReceiver(userBackgroundReceiver, new IntentFilter(Intent.ACTION_USER_BACKGROUND));
+                    receiversRegistered = true;
                 }
             } else {
                 pref.edit().putBoolean(PREF_TASKBAR_ACTIVE, false).apply();
@@ -167,9 +178,27 @@ public class NotificationService extends Service {
     }
 
     @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        SharedPreferences pref = U.getSharedPreferences(this);
+        if(pref.getBoolean(PREF_TASKBAR_ACTIVE, false) && U.canDrawOverlays(this)) {
+            scheduleServiceRestart(pref);
+        }
+        super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if(level >= TRIM_MEMORY_RUNNING_CRITICAL) {
+            com.farmerbb.taskbar.util.IconCache.getInstance(this).clearCache();
+        }
+    }
+
+    @Override
     public void onDestroy() {
         SharedPreferences pref = U.getSharedPreferences(this);
-        if(pref.getBoolean(PREF_IS_RESTARTING, false))
+        boolean isRestarting = pref.getBoolean(PREF_IS_RESTARTING, false);
+        if(isRestarting)
             pref.edit().remove(PREF_IS_RESTARTING).apply();
         else {
             U.sendBroadcast(this, ACTION_UPDATE_SWITCH);
@@ -181,13 +210,39 @@ public class NotificationService extends Service {
 
             if(!U.launcherIsDefault(this) || U.isChromeOs(this))
                 U.stopFreeformHack(this);
+
+            if(pref.getBoolean(PREF_TASKBAR_ACTIVE, false) && U.canDrawOverlays(this)) {
+                scheduleServiceRestart(pref);
+            }
         }
 
         super.onDestroy();
 
-        if(!isHidden) {
-            unregisterReceiver(userForegroundReceiver);
-            unregisterReceiver(userBackgroundReceiver);
+        if(receiversRegistered) {
+            receiversRegistered = false;
+            try {
+                unregisterReceiver(userForegroundReceiver);
+            } catch (IllegalArgumentException ignored) {}
+            try {
+                unregisterReceiver(userBackgroundReceiver);
+            } catch (IllegalArgumentException ignored) {}
+        }
+    }
+
+    private void scheduleServiceRestart(SharedPreferences pref) {
+        Intent restartIntent = new Intent(getApplicationContext(), NotificationService.class);
+        restartIntent.putExtra(EXTRA_START_SERVICES, !pref.getBoolean(PREF_IS_HIDDEN, false));
+
+        int flags = PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE;
+        PendingIntent pendingIntent = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? PendingIntent.getForegroundService(getApplicationContext(), 1, restartIntent, flags)
+                : PendingIntent.getService(getApplicationContext(), 1, restartIntent, flags);
+
+        AlarmManager alarmManager = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+        if(alarmManager != null && pendingIntent != null) {
+            try {
+                alarmManager.set(AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime() + 500, pendingIntent);
+            } catch (Exception ignored) {}
         }
     }
 }
